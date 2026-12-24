@@ -48,7 +48,7 @@ button.blue{background:#3b8fe0}button.gray{background:#8a94a0}button.green{backg
     <b>ころまる</b>（むらさき）は上から踏める<br>
     <b>トゲトゲ</b>（あか）は踏めない。とびこえよう<br>
     <b>★ボックス</b>は下から頭をぶつけるとコイン<br>
-    足が映らないときは<b>腕ふり</b>でも進めます<br>
+    足が映らないときは<b>腕ふり</b>でも進めます（いつも使うなら「走りかた」で選ぶ）<br>
     <b>2人で映ると2Pが参加</b>。いっしょにゴールをめざそう<br>
     <b>おたすけON</b>：穴の手前で止まるので、そこでジャンプ
    </div>
@@ -57,6 +57,8 @@ button.blue{background:#3b8fe0}button.gray{background:#8a94a0}button.green{backg
     <select id="selStage"></select>
     <label>主人公</label>
     <select id="selLook"><option value="self">自分の姿（切り抜き）</option><option value="bone">ほねぐみ（軽い）</option></select>
+    <label>走りかた</label>
+    <select id="selRun"><option value="leg">足ぶみ</option><option value="both">足ぶみ・腕ふりどちらでも</option></select>
     <label>ジャンプのしかた</label>
     <select id="selJump"><option value="both">ジャンプ・バンザイどちらでも</option><option value="hop">ほんとうにジャンプだけ</option><option value="banzai">バンザイだけ</option></select>
     <label>ジャンプの感度</label>
@@ -239,10 +241,13 @@ const PCOL=['#ff7a45','#3b8fe0'];
 const SENS=[{v:1.2,r:.05,a:.07,big:.14},{v:1.7,r:.07,a:.09,big:.18},{v:2.4,r:.1,a:.13,big:.26}];
 function mkTrack(i){
   const c=document.createElement('canvas');
-  return {i,lm:null,t:-1e9,hipX:0,steps:[],side:0,lastStep:0,base:null,aL:null,aR:null,armed:true,lastJump:0,
+  return {i,lm:null,t:-1e9,hipX:0,steps:[],side:0,sideA:0,lastLeg:-1e9,good:false,lastStep:0,base:null,aL:null,aR:null,armed:true,lastJump:0,
     armsUp:false,run:0,tp:60,full:false,src:'',flash:0,hist:[],cut:c,cx:c.getContext('2d'),hasCut:false,scale:0};
 }
 const TR=[mkTrack(0),mkTrack(1)];
+function resetTrack(T){
+  Object.assign(T,{lm:null,t:-1e9,steps:[],side:0,sideA:0,lastLeg:-1e9,good:false,base:null,aL:null,aR:null,hist:[],run:0,hasCut:false,scale:0,armed:true,armsUp:false});
+}
 const live=(T,now,ms=1200)=>now-T.t<ms;
 
 async function loadPose(){
@@ -253,9 +258,32 @@ async function loadPose(){
   const fs=await FilesetResolver.forVisionTasks(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${V}/wasm`);
   const opt=d=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:d},
     runningMode:'VIDEO',numPoses:poseN,outputSegmentationMasks:true,minPoseDetectionConfidence:.5,minPosePresenceConfidence:.5,minTrackingConfidence:.5});
-  try{pose=await PoseLandmarker.createFromOptions(fs,opt('GPU'));}
-  catch(e){pose=await PoseLandmarker.createFromOptions(fs,opt('CPU'));}
-  poseLoading=false;
+  makePose=d=>PoseLandmarker.createFromOptions(fs,opt(d));
+  try{
+    try{pose=await makePose('GPU');poseDev='GPU';}
+    catch(e){pose=await makePose('CPU');poseDev='CPU';}
+  }finally{poseLoading=false;}
+}
+// GPUだと切り抜き用マスクが空になる機種がある。続いたらCPUを試し、重すぎるときはGPUにもどす（切り抜きは骨格の形で代用）
+let makePose=null,poseDev='',gpuPose=null,cpuTried=false,badMask=0,avgMs=0,msN=0,gpuMs=0;
+async function tryCPU(){
+  cpuTried=true;
+  try{
+    const c=await makePose('CPU');
+    await c.setOptions({numPoses:poseN});
+    gpuPose=pose;gpuMs=avgMs;pose=c;poseDev='CPU';avgMs=0;msN=0;
+  }catch(e){console.warn(e);}
+}
+function checkSpeed(ms){
+  msN++;
+  if(msN<=3)return;                                        // はじめの数回は準備で遅い
+  avgMs=avgMs?lerp(avgMs,ms,.15):ms;
+  if(gpuPose&&msN>=20){
+    const g=gpuPose;gpuPose=null;
+    if(avgMs>60&&avgMs>gpuMs*1.3){
+      const c=pose;pose=g;poseDev='GPU';g.setOptions({numPoses:poseN}).catch(()=>{});setTimeout(()=>c.close(),0);
+    }else setTimeout(()=>g.close(),0);
+  }
 }
 async function setPoseCount(n){
   if(n===poseN)return;poseN=n;
@@ -284,12 +312,51 @@ function assign(hips,now){
     return hips[0]<=hips[1]?[0,1]:[1,0];   // はじめは左に立った人が1P
   }
   if(hips.length===1){
-    if(poseN===1)return [0];
+    if(poseN===1||!PL[1].active)return [0];                // 2Pがまだいなければ、1人はかならず1P
     if(L0&&L1)return [Math.abs(hips[0]-TR[0].hipX)<=Math.abs(hips[0]-TR[1].hipX)?0:1];
     if(L1&&!L0)return [1];
     return [0];
   }
   return [];
+}
+// 1人が二重に検出されたもの・影のようなあいまいな検出を取りのぞく
+const TORSO=[11,12,23,24], BODY=[0,11,12,13,14,23,24,25,26];
+const torso=L=>Math.hypot((L[11].x+L[12].x-L[23].x-L[24].x)/2,(L[11].y+L[12].y-L[23].y-L[24].y)/2);
+const score=L=>BODY.reduce((a,i)=>a+L[i].v,0)/BODY.length;
+function pickPeople(lms){
+  const c=lms.map((L,k)=>({L,k,tp:torso(L),sc:score(L)}));
+  if(c.length<2)return c;
+  const [a,b]=c,best=a.sc*a.tp>=b.sc*b.tp?a:b,other=best===a?b:a;
+  const gap=TORSO.reduce((s,i)=>s+Math.hypot(a.L[i].x-b.L[i].x,a.L[i].y-b.L[i].y),0)/4;
+  if(gap<.45*best.tp)return [best];                          // ほぼ同じ場所＝同じ人
+  if(players!=='2'&&(other.sc<.5||other.sc*other.tp<.4*best.sc*best.tp))return [best];
+  return c;
+}
+// マスクが使えるか（胴の中が人と判定されているか）
+function maskOK(m,mw,mh,L){
+  let best=0;
+  for(const t of [.1,.35,.6,.9]){
+    const x=lerp((L[11].x+L[12].x)/2,(L[23].x+L[24].x)/2,t)/DW,y=lerp((L[11].y+L[12].y)/2,(L[23].y+L[24].y)/2,t)/DH;
+    if(x<0||x>=1||y<0||y>=1)continue;
+    best=Math.max(best,m[Math.floor(y*mh)*mw+Math.floor(x*mw)]||0);
+  }
+  return best>.4;
+}
+// マスクが使えないとき：骨格に沿った太い形で自分の姿を切り抜く
+function cutByBones(T,L){
+  const c=T.cx,tp=Math.max(8,torso(L));
+  c.save();c.clearRect(0,0,DW,DH);
+  c.lineCap='round';c.lineJoin='round';c.fillStyle=c.strokeStyle='#000';
+  const seg=(ids,w)=>{c.lineWidth=w*tp;c.beginPath();ids.forEach((i,n)=>n?c.lineTo(L[i].x,L[i].y):c.moveTo(L[i].x,L[i].y));c.stroke();};
+  c.lineWidth=.3*tp;c.beginPath();for(const i of [11,12,24,23])c.lineTo(L[i].x,L[i].y);c.closePath();c.fill();c.stroke();
+  for(const a of [[11,13,15,19],[12,14,16,20]])seg(a.filter(i=>L[i].v>.3),.27);
+  for(const a of [[23,25,27],[24,26,28]])seg(a.filter(i=>L[i].v>.3),.36);
+  for(const a of [[27,29,31],[28,30,32]])seg(a.filter(i=>L[i].v>.3),.2);
+  const hx=(L[7].x+L[8].x)/2,hy=(L[7].y+L[8].y)/2;
+  c.lineWidth=.3*tp;c.beginPath();c.moveTo((L[11].x+L[12].x)/2,(L[11].y+L[12].y)/2);c.lineTo(hx,hy);c.stroke();
+  c.beginPath();c.ellipse(hx,hy-.04*tp,.3*tp,.38*tp,0,0,7);c.fill();
+  c.globalCompositeOperation='source-in';c.drawImage(dc,0,0);
+  c.restore();
 }
 let lastVT=-1,lastTs=0;
 function poseTick(now){
@@ -299,28 +366,37 @@ function poseTick(now){
   dctx.save();dctx.translate(DW,0);dctx.scale(-1,1);dctx.drawImage(vid,0,0,DW,DH);dctx.restore();
   const wantCut=look==='self';
   const frame=wantCut?dctx.getImageData(0,0,DW,DH):null;
-  const ts=Math.max(now,lastTs+1);lastTs=ts;
+  const ts=Math.max(now,lastTs+1);lastTs=ts;const t0=performance.now();let masked=0,empty=0;
   try{
     pose.detectForVideo(dc,ts,res=>{
-      const lms=(res.landmarks||[]).map(l=>l.map(p=>({x:p.x*DW,y:p.y*DH,v:p.visibility??1})));
+      const all=(res.landmarks||[]).map(l=>l.map(p=>({x:p.x*DW,y:p.y*DH,v:p.visibility??1})));
+      const ppl=pickPeople(all),lms=ppl.map(c=>c.L);
       const hips=lms.map(L=>(L[23].x+L[24].x)/2);
       const map=assign(hips,now);
       lms.forEach((L,k)=>{
         const T=TR[map[k]];if(!T)return;
-        T.lm=L;T.t=now;T.hipX=hips[k];
+        T.lm=L;T.t=now;T.hipX=hips[k];T.good=ppl[k].sc>.6;
         analyze(T,L,now);
-        const mk=res.segmentationMasks&&res.segmentationMasks[k];
-        if(wantCut&&mk&&frame){
+        if(!wantCut)return;
+        const mk=res.segmentationMasks&&res.segmentationMasks[ppl[k].k];
+        let ok=false;
+        if(mk&&frame){
           const m=mk.getAsFloat32Array();
-          if(m.length===DW*DH){
+          if(m.length===DW*DH&&maskOK(m,DW,DH,L)){
+            ok=true;
             const img=new ImageData(new Uint8ClampedArray(frame.data),DW,DH),d=img.data;
             for(let i=0;i<m.length;i++){const a=(m[i]-.35)*3.3;d[i*4+3]=a<=0?0:a>=1?255:a*255;}
-            T.cx.putImageData(img,0,0);T.hasCut=true;
+            T.cx.putImageData(img,0,0);
           }
         }
+        if(ok)masked++;else{empty++;cutByBones(T,L);}
+        T.hasCut=true;
       });
     });
   }catch(e){console.warn(e);}
+  checkSpeed(performance.now()-t0);
+  if(empty&&!masked)badMask++;else if(masked)badMask=0;
+  if(badMask>=8&&poseDev==='GPU'&&!cpuTried)tryCPU();
 }
 
 // 体の動きを読む（1人ぶん）
@@ -334,13 +410,17 @@ function analyze(T,L,now){
   T.full=legsOK&&feetOK;
   // --- 足ぶみ（左右のひざの高さの差が入れかわったら1歩） ---
   const bothUp=vis(15)>.5&&vis(16)>.5&&L[15].y<L[0].y-.2*tp&&L[16].y<L[0].y-.2*tp;
-  let d=null,th=0;
-  if(legsOK){d=(L[25].y-L[26].y)/tp;th=.15;T.src='あし';}
-  else if(vis(15)>.5&&vis(16)>.5&&!bothUp){d=(L[15].y-L[16].y)/tp;th=.4;T.src='うで';}
-  else T.src='';
-  if(d!==null){
-    if(d>th&&T.side!==1){T.side=1;step(T,now);}
-    else if(d<-th&&T.side!==-1){T.side=-1;step(T,now);}
+  const armsOK=vis(15)>.5&&vis(16)>.5&&!bothUp;
+  T.src=legsOK?'あし':'';
+  if(legsOK){
+    const d=(L[25].y-L[26].y)/tp,sd=d>.15?1:d<-.15?-1:0;
+    if(sd&&sd!==T.side){T.side=sd;T.lastLeg=now;step(T,now);}
+  }
+  // 腕ふり：足が見えないとき、または「どちらでも」のとき。足ぶみ中は二重に数えない
+  if(armsOK&&(!legsOK||runMode==='both')){
+    const d=(L[15].y-L[16].y)/tp,sd=d>.4?1:d<-.4?-1:0;
+    if(now-T.lastLeg>700)T.src='うで';
+    if(sd&&sd!==T.sideA){T.sideA=sd;if(now-T.lastLeg>700)step(T,now);}
   }
   // --- ジャンプ ---
   T.hist.push({t:now,hip:hipY,sh:shY});if(T.hist.length>4)T.hist.shift();
@@ -376,8 +456,8 @@ function step(T,now){
 function bodyJump(T){T.flash=.5;if(state==='play')PL[T.i].jumpBuf=.35;}
 
 // ================= ゲーム状態 =================
-let state='menu',stageIdx=0,S=null,look='self',jumpMode='both',sens=1,useCam=false,assist=true,players='auto';
-let cam=0,calibT=0,countT=0,toast={t:0,s:''},parts=[],stats={},gone1=0;
+let state='menu',stageIdx=0,S=null,look='self',jumpMode='both',runMode='leg',sens=1,useCam=false,assist=true,players='auto';
+let cam=0,calibT=0,countT=0,toast={t:0,s:''},parts=[],stats={},gone1=0,join1=0,gone0=0;
 const mkPlayer=i=>({i,x:3,y:GY-1.8,w:.8,h:1.8,vx:0,vy:0,on:false,coy:0,inv:0,hearts:3,walk:0,active:i===0,jumpBuf:0,edgeT:0,stuck:0,steps:0});
 const PL=[mkPlayer(0),mkPlayer(1)];
 let cp=3;
@@ -389,7 +469,7 @@ function newStage(i){
   stageIdx=i;S=buildStage(STAGES[i]);
   PL[0]=mkPlayer(0);PL[1]=mkPlayer(1);
   PL[1].x=1.8;PL[1].active=players==='2';
-  cp=3;cam=0;parts=[];gone1=0;
+  cp=3;cam=0;parts=[];gone1=join1=gone0=0;
   stats={coins:0,time:0,miss:0,stomp:0};
 }
 const solid=(x,y)=>{if(x<0)return true;if(x>=S.w||y<0||y>=ROWS)return false;return S.g[y][x]!==0;};
@@ -488,9 +568,18 @@ function update(dt,now){
   // 2Pの参加・退出（自動のとき）
   if(players==='auto'&&useCam){
     const p2=PL[1];
-    if(live(TR[1],now,800)){gone1=0;
-      if(!p2.active){const a=PL[0];Object.assign(p2,{active:true,x:Math.max(cam,a.x-1),y:a.y-2.2,vx:0,vy:0,hearts:3,inv:1.5,jumpBuf:0});sfx('join');say('2Pが参加！',1.6);}
-    }else if(p2.active){gone1+=dt;if(gone1>3){p2.active=false;say('2Pがぬけました',1.6);}}
+    // 2人目は、はっきり映った状態が2秒続いたら参加（二重検出や影で勝手に始まらないように）
+    const both=live(TR[0],now,500)&&live(TR[1],now,500)&&TR[1].good;
+    join1=both?join1+dt:0;
+    if(p2.active||join1>2){if(live(TR[1],now,800))gone1=0;
+      if(!p2.active){gone1=gone0=0;const a=PL[0];Object.assign(p2,{active:true,x:Math.max(cam,a.x-1),y:a.y-2.2,vx:0,vy:0,hearts:3,inv:1.5,jumpBuf:0});sfx('join');say('2Pが参加！',1.6);}
+      if(!live(TR[1],now,800)){gone1+=dt;if(gone1>3){p2.active=false;join1=0;say('2Pがぬけました',1.6);}}
+      // 1Pだけがいなくなったら、残った人が1Pになって続ける
+      else if(!live(TR[0],now,800)){gone0+=dt;if(gone0>3){
+        const a=PL[0];Object.assign(a,{x:p2.x,y:p2.y,vx:0,vy:0,inv:1.5});
+        p2.active=false;join1=gone0=0;resetTrack(TR[0]);resetTrack(TR[1]);say('1人プレイになりました',1.6);}
+      }else gone0=0;
+    }
   }
   // 入力と動き
   for(const p of PL){
@@ -683,7 +772,7 @@ function drawPlayer(p,now){
   if(p.edgeT>0&&p.on)outlined('ジャンプ！',fx,fy-ph-TS*1.5,TS*.6,'#ffd23f','center');
   if(p.inv>0&&Math.floor(now/90)%2)return;
   ctx.fillStyle='rgba(0,0,0,.18)';ctx.beginPath();ctx.ellipse(fx,fy,TS*.5,TS*.12,0,0,7);ctx.fill();
-  const fresh=useCam&&T.lm&&live(T,now,600);
+  const fresh=useCam&&T.lm;      // 一瞬見失っても、最後の姿を表示し続ける
   if(fresh&&look==='self'&&T.hasCut){
     const X=selfXform(T,ph),L=T.lm,tp=T.tp;
     let x0=1e9,x1=-1e9,y0=1e9;
@@ -759,7 +848,7 @@ function drawHUD(now){
     const mw=W*.2,mh=fs*.45;
     act.forEach((p,k)=>{
       const mx=pad+k*(mw+pad*2),my=H-pad-mh-fs*1.6;
-      outlined((act.length>1?`${p.i+1}P `:'')+'あしぶみ',mx,my-fs*.85,fs*.6,act.length>1?PCOL[p.i]:'#fff');
+      outlined((act.length>1?`${p.i+1}P `:'')+(runMode==='both'?'はしる':'あしぶみ'),mx,my-fs*.85,fs*.6,act.length>1?PCOL[p.i]:'#fff');
       ctx.fillStyle='rgba(0,0,0,.4)';rr(mx,my,mw,mh,mh/2);ctx.fill();
       const g=ctx.createLinearGradient(mx,0,mx+mw,0);g.addColorStop(0,'#5dff8a');g.addColorStop(1,'#ff6b3d');
       ctx.fillStyle=g;rr(mx,my,Math.max(mh,mw*TR[p.i].run),mh,mh/2);ctx.fill();
@@ -793,7 +882,7 @@ function render(now){
   if(state==='count'){
     ctx.fillStyle='rgba(0,0,0,.25)';ctx.fillRect(0,0,W,H);
     outlined(String(Math.ceil(countT)),W/2,H*.32,H*.3,'#ffd23f','center');
-    outlined('足ぶみで進む／ジャンプかバンザイでジャンプ',W/2,H*.68,H*.05,'#fff','center');
+    outlined((runMode==='both'?'足ぶみか腕ふり':'足ぶみ')+'で進む／ジャンプかバンザイでジャンプ',W/2,H*.68,H*.05,'#fff','center');
   }
 }
 
@@ -817,7 +906,7 @@ async function goFull(){
   try{await document.documentElement.requestFullscreen?.();await screen.orientation?.lock?.('landscape');}catch(e){}
 }
 function readSettings(){
-  look=$('selLook').value;jumpMode=$('selJump').value;sens=+$('selSens').value;
+  look=$('selLook').value;jumpMode=$('selJump').value;runMode=$('selRun').value;sens=+$('selSens').value;
   players=$('selPlayers').value;assist=$('selAssist').value==='on';
 }
 function showGameUI(){
@@ -829,7 +918,7 @@ function showGameUI(){
 function initAudio(){if(!AC)AC=new (window.AudioContext||window.webkitAudioContext)();AC.resume?.();}
 $('bCam').onclick=async()=>{
   initAudio();readSettings();goFull();keepAwake();
-  useCam=true;newStage(+$('selStage').value);
+  useCam=true;TR.forEach(resetTrack);badMask=0;newStage(+$('selStage').value);
   state='calib';calibT=0;showGameUI();
   try{
     poseN=players==='1'?1:2;
